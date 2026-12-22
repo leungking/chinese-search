@@ -1,0 +1,26 @@
+{
+  "autoload": {
+    "psr-4": {
+      "Hooey\\ChineseSearch\\": "src/"
+    }
+  },
+  "description": "Chinese-friendly discussion/post search: multi-term substring (AND) matching on title and content, title matches ranked first. Builds on core search_cjk_mode.",
+  "extra": {
+    "flarum-extension": {
+      "icon": {
+        "backgroundColor": "#147A8A",
+        "color": "#ffffff",
+        "name": "fas fa-magnifying-glass"
+      },
+      "title": "中文搜索增强"
+    }
+  },
+  "license": "MIT",
+  "name": "leungking/chinese-search",
+  "require": {
+    "flarum/core": "^2.1",
+    "php": "^8.3"
+  },
+  "type": "flarum-extension",
+  "version": "1.0.1"
+}
