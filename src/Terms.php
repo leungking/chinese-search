@@ -26,8 +26,13 @@ trait Terms
      */
     protected function termGroups(string $value): array
     {
-        $parts = preg_split('/[\s\x{3000}]+/u', trim($value)) ?: [];
+        // Hard cap on total query length: expansion work (OpenCC,
+        // engine calls, LIKE groups) must stay bounded no matter
+        // what a guest types.
+        $value = mb_substr(trim($value), 0, 100);
+        $parts = preg_split('/[\s\x{3000}]+/u', $value) ?: [];
         $parts = array_values(array_filter($parts, fn ($p) => $p !== ''));
+        $parts = array_map(fn ($p) => mb_substr($p, 0, 50), $parts);
 
         $max = (int) $this->setting('max_terms', '8');
         $max = max(1, min(16, $max ?: 8));
@@ -102,15 +107,61 @@ trait Terms
         if (!is_resource($proc)) {
             return [];
         }
-        fwrite($pipes[0], implode("\n", array_map(fn ($i) => $parts[$i], $idx)));
-        fclose($pipes[0]);
-        $out = stream_get_contents($pipes[1]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        proc_close($proc);
-        if ($out === false) {
-            return [];
+        // Bounded wait: a hung OpenCC must not occupy the worker.
+        stream_set_blocking($pipes[0], false);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+        $in = implode("\n", array_map(fn ($i) => $parts[$i], $idx));
+        $out = '';
+        $inOpen = true;
+        $deadline = microtime(true) + 2.0;
+        while (true) {
+            if (microtime(true) >= $deadline) {
+                proc_terminate($proc);
+                foreach ($pipes as $p) {
+                    if (is_resource($p)) {
+                        fclose($p);
+                    }
+                }
+                proc_close($proc);
+
+                return [];
+            }
+            $read = [$pipes[1], $pipes[2]];
+            $write = $inOpen ? [$pipes[0]] : [];
+            $except = null;
+            if (@stream_select($read, $write, $except, 0, 200000) === false) {
+                break;
+            }
+            foreach ($write as $w) {
+                $written = @fwrite($w, $in);
+                if ($written === false || $written === 0) {
+                    fclose($pipes[0]);
+                    $inOpen = false;
+                } else {
+                    $in = substr($in, $written);
+                    if ($in === '') {
+                        fclose($pipes[0]);
+                        $inOpen = false;
+                    }
+                }
+            }
+            foreach ($read as $r) {
+                $chunk = stream_get_contents($r);
+                if ($r === $pipes[1] && $chunk !== false) {
+                    $out .= $chunk;
+                }
+            }
+            if (!$inOpen && feof($pipes[1])) {
+                break;
+            }
         }
+        foreach ($pipes as $p) {
+            if (is_resource($p)) {
+                fclose($p);
+            }
+        }
+        proc_close($proc);
 
         $lines = explode("\n", trim($out));
         $result = [];
@@ -130,11 +181,14 @@ trait Terms
      * never hit an engine twice. Any engine failure just means the
      * original term is searched alone: search never breaks.
      *
-     * Every enabled engine's translation is kept as an alternative:
-     * engines disagree on single words (one may give a Traditional
-     * or off-context word), and any alternative matching is enough.
-     * Translations are also run through OpenCC so a Traditional
-     * result still matches Simplified posts.
+     * The first engine (by priority) that returns a usable word
+     * wins and the rest are not called: querying every engine for
+     * every word made a multi-word English search take ~100s. A
+     * Traditional result is accepted too, because it is also run
+     * through OpenCC so it matches Simplified posts. The whole
+     * expansion shares a 6-second budget, and uncached lookups are
+     * rate-limited per IP; words skipped for budget/rate reasons
+     * are not cached as misses.
      *
      * @param string[] $parts
      * @return array<int, string[]>
@@ -151,26 +205,73 @@ trait Terms
             return [];
         }
 
+        $deadline = microtime(true) + 6.0;
         $cache = $this->searchCache();
         $result = [];
-        $dirty = false;
+        $newEntries = [];
         foreach ($idx as $i => $word) {
             if (array_key_exists($word, $cache)) {
                 $result[$i] = $cache[$word];
                 continue;
             }
-            $zh = $this->translateWord($word);
-            // Cache hits and misses alike (miss = []) so a word no
-            // engine can translate is not retried every search.
-            $cache[$word] = $zh;
-            $dirty = true;
+            if (microtime(true) >= $deadline || !$this->searchRateLimitOk()) {
+                // Budget/rate exhausted: search the original term
+                // alone, and do not poison the cache with a miss.
+                $result[$i] = [];
+                continue;
+            }
+            $timedOut = false;
+            $zh = $this->translateWord($word, $deadline, $timedOut);
+            if (!$timedOut) {
+                // Cache hits and genuine misses alike (miss = []) so
+                // a word no engine can translate is not retried
+                // every search.
+                $newEntries[$word] = $zh;
+            }
             $result[$i] = $zh;
         }
-        if ($dirty) {
-            $this->saveSearchCache($cache);
+        if ($newEntries !== []) {
+            $this->saveSearchCache($newEntries);
         }
 
         return $result;
+    }
+
+    /**
+     * Per-IP limit on uncached English lookups (30/minute), atomic
+     * under flock. Cached words never count against it.
+     */
+    private function searchRateLimitOk(): bool
+    {
+        $file = $this->cacheFile();
+        if (!$file) {
+            return true;
+        }
+        $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+        $rlFile = dirname($file).'/rl-search-'.hash('sha256', (string) $ip).'.json';
+        $fh = @fopen($rlFile, 'c+');
+        if (!$fh) {
+            return true;
+        }
+        try {
+            flock($fh, LOCK_EX);
+            $now = time();
+            $rl = json_decode((string) stream_get_contents($fh), true) ?: [];
+            $rl = array_values(array_filter(is_array($rl) ? $rl : [], fn ($ts) => is_numeric($ts) && $ts > $now - 60));
+            if (count($rl) >= 30) {
+                return false;
+            }
+            $rl[] = $now;
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, json_encode($rl));
+            fflush($fh);
+
+            return true;
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
     }
 
     private function cacheFile(): ?string
@@ -194,24 +295,81 @@ trait Terms
             return [];
         }
         $data = @json_decode((string) @file_get_contents($file), true);
+        if (!is_array($data)) {
+            return [];
+        }
+        // Validate shape: a corrupt/poisoned file must not break
+        // search or smuggle non-string alternatives into LIKEs.
+        $clean = [];
+        foreach ($data as $word => $alts) {
+            if (!is_string($word) || !is_array($alts)) {
+                continue;
+            }
+            $clean[$word] = array_values(array_filter(
+                $alts,
+                fn ($a) => is_string($a) && $a !== '' && mb_strlen($a) <= 20
+            ));
+        }
 
-        return is_array($data) ? $data : [];
+        return $clean;
     }
 
-    private function saveSearchCache(array $cache): void
+    /**
+     * Merge new entries into the cache file atomically: flock,
+     * re-read (so concurrent searches do not lose each other's
+     * entries), cap entry count and file size (oldest evicted),
+     * write to a temp file and rename over the original.
+     *
+     * @param array<string, string[]> $newEntries
+     */
+    private function saveSearchCache(array $newEntries): void
     {
         $file = $this->cacheFile();
         if (!$file) {
             return;
         }
-        if (count($cache) > 2000) {
-            $cache = array_slice($cache, -2000, null, true);
+        $lock = @fopen($file.'.lock', 'c');
+        if ($lock) {
+            flock($lock, LOCK_EX);
         }
-        @file_put_contents($file, json_encode($cache, JSON_UNESCAPED_UNICODE), LOCK_EX);
+        try {
+            $cache = $this->searchCache();
+            foreach ($newEntries as $word => $alts) {
+                unset($cache[$word]); // refresh recency
+                $cache[$word] = $alts;
+            }
+            if (count($cache) > 2000) {
+                $cache = array_slice($cache, -2000, null, true);
+            }
+            $json = json_encode($cache, JSON_UNESCAPED_UNICODE);
+            while ($json !== false && strlen($json) > 512 * 1024 && count($cache) > 100) {
+                $cache = array_slice($cache, (int) (count($cache) * 0.1) + 1, null, true);
+                $json = json_encode($cache, JSON_UNESCAPED_UNICODE);
+            }
+            if ($json === false) {
+                return;
+            }
+            $tmp = $file.'.tmp'.getmypid();
+            if (@file_put_contents($tmp, $json) !== false) {
+                @rename($tmp, $file);
+            }
+            @unlink($tmp);
+        } finally {
+            if ($lock) {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
     }
 
-    /** @return string[] distinct translations from all enabled engines */
-    private function translateWord(string $word): array
+    /**
+     * First usable translation wins (engines in priority order);
+     * later engines are not called. $timedOut is set when the
+     * shared budget ran out, so the caller does not cache a miss.
+     *
+     * @return string[]
+     */
+    private function translateWord(string $word, float $deadline, bool &$timedOut): array
     {
         $st = fn ($k) => trim((string) ($this->settings->get('leungking-site-translate.'.$k) ?? ''));
         $on = function ($id, $configured) use ($st) {
@@ -227,11 +385,11 @@ trait Terms
 
         $engines = [
             ['prio' => $prio('google', 1), 'on' => $on('google', true),
-             'fn' => fn () => $this->viaGoogle($word)],
+             'fn' => fn () => $this->viaGoogle($word, $deadline)],
             ['prio' => $prio('libretranslate', 2), 'on' => $on('libretranslate', $st('libretranslate_url') !== ''),
-             'fn' => fn () => $this->viaLibre($word, $st)],
+             'fn' => fn () => $this->viaLibre($word, $st, $deadline)],
             ['prio' => $prio('mymemory', 3), 'on' => $on('mymemory', true),
-             'fn' => fn () => $this->viaMyMemory($word, $st)],
+             'fn' => fn () => $this->viaMyMemory($word, $st, $deadline)],
         ];
         usort($engines, fn ($a, $b) => $a['prio'] <=> $b['prio']);
 
@@ -240,14 +398,26 @@ trait Terms
             if (!$engine['on']) {
                 continue;
             }
+            if (microtime(true) >= $deadline) {
+                $timedOut = true;
+                break;
+            }
             try {
                 $zh = ($engine['fn'])();
             } catch (\Throwable $e) {
                 $zh = null;
             }
             $zh = $this->cleanTranslation($zh);
-            if ($zh !== null && !in_array($zh, $found, true)) {
+            if ($zh !== null) {
+                // Accept immediately, even if Traditional: the
+                // Simplified form is added below, so e.g. a
+                // Traditional result for "parking" still matches
+                // Simplified posts. No need to ask other engines.
                 $found[] = $zh;
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                $timedOut = true;
             }
         }
 
@@ -277,12 +447,25 @@ trait Terms
         return $zh;
     }
 
-    private function httpGet(string $url, int $timeout): ?string
+    /** Seconds left for one engine call: 3s cap, budget-bound. */
+    private function engineTimeout(float $deadline): float
     {
+        return min(3.0, $deadline - microtime(true));
+    }
+
+    private function httpGet(string $url, float $deadline): ?string
+    {
+        $timeout = $this->engineTimeout($deadline);
+        if ($timeout < 0.25) {
+            return null;
+        }
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_TIMEOUT_MS => (int) ($timeout * 1000),
+            CURLOPT_CONNECTTIMEOUT_MS => (int) (min(2.0, $timeout) * 1000),
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
         ]);
         $body = curl_exec($ch);
@@ -292,11 +475,11 @@ trait Terms
         return ($code === 200 && $body) ? $body : null;
     }
 
-    private function viaGoogle(string $word): ?string
+    private function viaGoogle(string $word, float $deadline): ?string
     {
         $body = $this->httpGet(
             'https://translate.googleapis.com/translate_a/single?client=at&sl=en&tl=zh-CN&dt=t&q='.urlencode($word),
-            4
+            $deadline
         );
         $data = $body ? json_decode($body, true) : null;
         if (!isset($data[0]) || !is_array($data[0])) {
@@ -312,10 +495,70 @@ trait Terms
         return $out !== '' ? $out : null;
     }
 
-    private function viaLibre(string $word, callable $st): ?string
+    /**
+     * SSRF guard for the admin-configured LibreTranslate URL (same
+     * rules as site-translate): http/https only, metadata and
+     * link-local addresses blocked, loopback explicitly allowed
+     * (production runs http://127.0.0.1:5000).
+     */
+    private function libreUrlAllowed(string $url): bool
+    {
+        $parts = parse_url($url);
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
+        if (!in_array($scheme, ['http', 'https'], true) || $host === ''
+            || isset($parts['user']) || isset($parts['pass'])) {
+            return false;
+        }
+        if (in_array($host, ['metadata.google.internal', 'metadata', 'instance-data'], true)) {
+            return false;
+        }
+        $blockedIp = function (string $ip): bool {
+            if (str_contains($ip, ':')) {
+                $bin = @inet_pton($ip);
+                if ($bin === false) {
+                    return true;
+                }
+                if (ord($bin[0]) === 0xfe && (ord($bin[1]) & 0xc0) === 0x80) {
+                    return true; // fe80::/10
+                }
+
+                return $bin === inet_pton('fd00:ec2::254');
+            }
+            $long = ip2long($ip);
+            if ($long === false) {
+                return true;
+            }
+
+            return ($long & 0xffff0000) === ip2long('169.254.0.0')
+                || $ip === '100.100.100.200';
+        };
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return !$blockedIp($host);
+        }
+        if ($host === 'localhost' || str_ends_with($host, '.localhost')) {
+            return true;
+        }
+        $ips = @gethostbynamel($host) ?: [];
+        foreach (@dns_get_record($host, DNS_AAAA) ?: [] as $rec) {
+            if (!empty($rec['ipv6'])) {
+                $ips[] = $rec['ipv6'];
+            }
+        }
+        foreach ($ips as $ip) {
+            if ($blockedIp($ip)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function viaLibre(string $word, callable $st, float $deadline): ?string
     {
         $url = $st('libretranslate_url');
-        if ($url === '') {
+        $timeout = $this->engineTimeout($deadline);
+        if ($url === '' || $timeout < 0.25 || !$this->libreUrlAllowed($url)) {
             return null;
         }
         $payload = ['q' => $word, 'source' => 'en', 'target' => 'zh', 'format' => 'text'];
@@ -326,7 +569,11 @@ trait Terms
         $ch = curl_init(rtrim($url, '/').'/translate');
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => 5,
+            CURLOPT_TIMEOUT_MS => (int) ($timeout * 1000),
+            CURLOPT_CONNECTTIMEOUT_MS => (int) (min(2.0, $timeout) * 1000),
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_POST => true,
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             CURLOPT_POSTFIELDS => json_encode($payload),
@@ -339,14 +586,14 @@ trait Terms
         return !empty($data['translatedText']) ? trim($data['translatedText']) : null;
     }
 
-    private function viaMyMemory(string $word, callable $st): ?string
+    private function viaMyMemory(string $word, callable $st, float $deadline): ?string
     {
         $url = 'https://api.mymemory.translated.net/get?q='.urlencode($word).'&langpair=en|zh-CN';
         $email = $st('mymemory_email');
         if ($email !== '') {
             $url .= '&de='.urlencode($email);
         }
-        $body = $this->httpGet($url, 4);
+        $body = $this->httpGet($url, $deadline);
         $data = $body ? json_decode($body, true) : null;
         $text = $data['responseData']['translatedText'] ?? null;
         if ($text && (string) ($data['responseStatus'] ?? '') === '200'
