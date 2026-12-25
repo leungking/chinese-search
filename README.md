@@ -19,5 +19,5 @@ Flarum 2.1 官方 `search_cjk_mode` 改用子串 LIKE 后单字词可搜，但�
 后台 → 扩展 → 中文搜索增强可开关：
 
 - **繁体搜索**（默认开）：繁体词经本机 OpenCC（tw2sp）转简体后匹配简体帖子，原词同时匹配。
-- **英文搜索**（默认开）：英文词译成中文后匹配中文帖子，原词同时匹配。翻译引擎、开关与优先级跟随「全站翻译」后台设置（Google / LibreTranslate / MyMemory），译词缓存在 `storage/translate-cache/search-en.json`，引擎失败时只搜原词，不影响搜索本身。
+- **英文搜索**（默认开）：英文词译成中文后匹配中文帖子，原词同时匹配。翻译引擎、开关与优先级跟随「全站翻译」后台设置（Google / LibreTranslate / MyMemory），译词缓存在 `storage/translate-cache/search-en-v2.json`，引擎失败时只搜原词，不影响搜索本身。
 - **最多搜索词数**（默认 8，1–16）。

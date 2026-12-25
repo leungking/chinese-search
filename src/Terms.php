@@ -47,7 +47,11 @@ trait Terms
         $groups = [];
         foreach ($parts as $i => $part) {
             $alts = [$part];
-            foreach ([$simplified[$i] ?? null, $translated[$i] ?? null] as $alt) {
+            $candidates = array_merge(
+                [$simplified[$i] ?? null],
+                $translated[$i] ?? []
+            );
+            foreach ($candidates as $alt) {
                 if ($alt !== null && $alt !== '' && $alt !== $part && !in_array($alt, $alts, true)) {
                     $alts[] = $alt;
                 }
@@ -126,8 +130,14 @@ trait Terms
      * never hit an engine twice. Any engine failure just means the
      * original term is searched alone: search never breaks.
      *
+     * Every enabled engine's translation is kept as an alternative:
+     * engines disagree on single words (one may give a Traditional
+     * or off-context word), and any alternative matching is enough.
+     * Translations are also run through OpenCC so a Traditional
+     * result still matches Simplified posts.
+     *
      * @param string[] $parts
-     * @return array<int, string|null>
+     * @return array<int, string[]>
      */
     private function englishToChinese(array $parts): array
     {
@@ -150,8 +160,8 @@ trait Terms
                 continue;
             }
             $zh = $this->translateWord($word);
-            // Cache hits and misses alike (miss = null) so a word an
-            // engine cannot translate is not retried every search.
+            // Cache hits and misses alike (miss = []) so a word no
+            // engine can translate is not retried every search.
             $cache[$word] = $zh;
             $dirty = true;
             $result[$i] = $zh;
@@ -173,10 +183,10 @@ trait Terms
             @mkdir($dir, 0775, true);
         }
 
-        return $dir.'/search-en.json';
+        return $dir.'/search-en-v2.json';
     }
 
-    /** @return array<string, string|null> */
+    /** @return array<string, string[]> */
     private function searchCache(): array
     {
         $file = $this->cacheFile();
@@ -200,7 +210,8 @@ trait Terms
         @file_put_contents($file, json_encode($cache, JSON_UNESCAPED_UNICODE), LOCK_EX);
     }
 
-    private function translateWord(string $word): ?string
+    /** @return string[] distinct translations from all enabled engines */
+    private function translateWord(string $word): array
     {
         $st = fn ($k) => trim((string) ($this->settings->get('leungking-site-translate.'.$k) ?? ''));
         $on = function ($id, $configured) use ($st) {
@@ -224,6 +235,7 @@ trait Terms
         ];
         usort($engines, fn ($a, $b) => $a['prio'] <=> $b['prio']);
 
+        $found = [];
         foreach ($engines as $engine) {
             if (!$engine['on']) {
                 continue;
@@ -234,12 +246,21 @@ trait Terms
                 $zh = null;
             }
             $zh = $this->cleanTranslation($zh);
-            if ($zh !== null) {
-                return $zh;
+            if ($zh !== null && !in_array($zh, $found, true)) {
+                $found[] = $zh;
             }
         }
 
-        return null;
+        // A Traditional result must also match Simplified posts.
+        if ($found !== [] && $this->enabled('traditional_enabled')) {
+            foreach ($this->toSimplified($found) as $simp) {
+                if ($simp !== null && !in_array($simp, $found, true)) {
+                    $found[] = $simp;
+                }
+            }
+        }
+
+        return $found;
     }
 
     private function cleanTranslation(?string $zh): ?string
@@ -331,7 +352,12 @@ trait Terms
         if ($text && (string) ($data['responseStatus'] ?? '') === '200'
             && empty($data['quotaFinished'])
             && !preg_match('/MYMEMORY WARNING|INVALID|QUERY LENGTH LIMIT/i', $text)) {
-            return trim($text);
+            // Dictionary-style answers list several glosses; the
+            // first is the usable search term.
+            $first = trim(explode(',', str_replace('，', ',', $text))[0]);
+            $first = preg_replace('/^[a-z]+\.\s*/', '', $first);
+
+            return $first !== '' ? $first : null;
         }
 
         return null;
