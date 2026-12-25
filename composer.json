@@ -4,7 +4,7 @@
       "Hooey\\ChineseSearch\\": "src/"
     }
   },
-  "description": "Chinese-friendly discussion/post search: multi-term substring (AND) matching on title and content, title matches ranked first. Builds on core search_cjk_mode.",
+  "description": "Chinese-friendly discussion/post search: multi-term substring (AND) matching, title matches first, Traditional-to-Simplified and English-to-Chinese query expansion.",
   "extra": {
     "flarum-extension": {
       "icon": {
@@ -22,5 +22,5 @@
     "php": "^8.3"
   },
   "type": "flarum-extension",
-  "version": "1.0.1"
+  "version": "1.1.0"
 }

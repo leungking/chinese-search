@@ -3,27 +3,38 @@
 namespace Hooey\ChineseSearch;
 
 use Flarum\Discussion\Search\FulltextFilter as CoreFilter;
+use Flarum\Foundation\Paths;
 use Flarum\Post\Post;
 use Flarum\Search\SearchState;
+use Flarum\Settings\SettingsRepositoryInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 
 /**
  * Multi-term AND substring search over discussion title + visible
  * comment content. Mirrors core search_cjk_mode (LIKE) semantics and
- * its visibility scoping, but splits the query on whitespace so
- * "验房 整改" matches discussions containing both terms anywhere,
- * and ranks title matches first.
+ * its visibility scoping, but splits the query on whitespace so a
+ * two-term query matches discussions containing both terms anywhere,
+ * and ranks title matches first. Each term is a group of
+ * alternatives (as typed / Simplified / Chinese translation, see
+ * Terms): any alternative in the group counts as that term hitting.
  */
 class DiscussionFulltextFilter extends CoreFilter
 {
     use Terms;
 
+    public function __construct(
+        SettingsRepositoryInterface $settings,
+        protected ?Paths $paths = null
+    ) {
+        parent::__construct($settings);
+    }
+
     public function search(SearchState $state, string $value): void
     {
-        $terms = $this->terms($value);
+        $groups = $this->termGroups($value);
 
-        if ($terms === []) {
+        if ($groups === []) {
             parent::search($state, $value);
 
             return;
@@ -33,31 +44,36 @@ class DiscussionFulltextFilter extends CoreFilter
         $grammar = $query->getGrammar();
         $actor = $state->getActor();
 
-        $matchingComments = function (QueryBuilder $query, array $terms) use ($actor): QueryBuilder {
-            $query
-                ->from('posts')
-                ->whereColumn('posts.discussion_id', 'discussions.id')
-                ->where('posts.type', 'comment')
-                ->whereIn('posts.id', Post::whereVisibleTo($actor)->select('posts.id')->toBase());
-
-            foreach ($terms as $term) {
-                $query->whereLike('posts.content', "%$term%");
-            }
-
-            return $query;
-        };
-
-        // Earliest post matching any term, else first post (title-only hit),
-        // keeping the mostRelevantPost include working like core.
-        $anyTerm = function (QueryBuilder $query) use ($actor, $terms): QueryBuilder {
+        // A visible comment matching one term group (any alternative).
+        $matchingComments = function (QueryBuilder $query, array $group) use ($actor): QueryBuilder {
             $query
                 ->from('posts')
                 ->whereColumn('posts.discussion_id', 'discussions.id')
                 ->where('posts.type', 'comment')
                 ->whereIn('posts.id', Post::whereVisibleTo($actor)->select('posts.id')->toBase())
-                ->where(function (QueryBuilder $query) use ($terms) {
-                    foreach ($terms as $term) {
-                        $query->orWhereLike('posts.content', "%$term%");
+                ->where(function (QueryBuilder $query) use ($group) {
+                    foreach ($group as $alt) {
+                        $query->orWhereLike('posts.content', "%$alt%");
+                    }
+                });
+
+            return $query;
+        };
+
+        // Earliest post matching any alternative of any group, else
+        // first post (title-only hit), keeping the mostRelevantPost
+        // include working like core.
+        $anyAlt = function (QueryBuilder $query) use ($actor, $groups): QueryBuilder {
+            $query
+                ->from('posts')
+                ->whereColumn('posts.discussion_id', 'discussions.id')
+                ->where('posts.type', 'comment')
+                ->whereIn('posts.id', Post::whereVisibleTo($actor)->select('posts.id')->toBase())
+                ->where(function (QueryBuilder $query) use ($groups) {
+                    foreach ($groups as $group) {
+                        foreach ($group as $alt) {
+                            $query->orWhereLike('posts.content', "%$alt%");
+                        }
                     }
                 });
 
@@ -66,27 +82,35 @@ class DiscussionFulltextFilter extends CoreFilter
 
         $coalesce = 'coalesce(min('.$grammar->wrap('posts.id').'), '.$grammar->wrap('discussions.first_post_id').')';
 
-        $query->selectSub(function (QueryBuilder $query) use ($anyTerm, $coalesce) {
-            $anyTerm($query)->selectRaw($coalesce);
+        $query->selectSub(function (QueryBuilder $query) use ($anyAlt, $coalesce) {
+            $anyAlt($query)->selectRaw($coalesce);
         }, 'most_relevant_post_id');
 
-        // Every term must hit the title or a visible comment. A term may
-        // hit the title while another hits the body, so also accept the
-        // case where all terms together are covered by title+body: check
-        // per term (title OR body) which is the AND semantics users expect.
-        foreach ($terms as $term) {
-            $query->where(function (Builder $query) use ($term, $matchingComments) {
-                $query->whereLike('discussions.title', "%$term%")
-                    ->orWhereExists(function (QueryBuilder $query) use ($term, $matchingComments) {
-                        $matchingComments($query, [$term])->selectRaw('1');
-                    });
+        // Every term group must hit the title or a visible comment.
+        foreach ($groups as $group) {
+            $query->where(function (Builder $query) use ($group, $matchingComments) {
+                $query->where(function (Builder $query) use ($group) {
+                    foreach ($group as $alt) {
+                        $query->orWhereLike('discussions.title', "%$alt%");
+                    }
+                })->orWhereExists(function (QueryBuilder $query) use ($group, $matchingComments) {
+                    $matchingComments($query, $group)->selectRaw('1');
+                });
             });
         }
 
-        // Title matches first (more matched terms in title = higher),
-        // then most recently active.
-        $score = implode(' + ', array_fill(0, count($terms), '(case when '.$grammar->wrap('discussions.title').' like ? then 1 else 0 end)'));
-        $bindings = array_map(fn ($term) => "%$term%", $terms);
+        // Title matches first (more term groups hitting the title =
+        // higher), then most recently active.
+        $cases = [];
+        $bindings = [];
+        foreach ($groups as $group) {
+            $likes = implode(' or ', array_fill(0, count($group), $grammar->wrap('discussions.title').' like ?'));
+            $cases[] = "(case when ($likes) then 1 else 0 end)";
+            foreach ($group as $alt) {
+                $bindings[] = "%$alt%";
+            }
+        }
+        $score = implode(' + ', $cases);
 
         $state->setDefaultSort(function (Builder $query) use ($score, $bindings) {
             $query->orderByRaw("($score) desc", $bindings);
